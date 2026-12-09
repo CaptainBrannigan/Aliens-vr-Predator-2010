@@ -11,8 +11,11 @@
 #include <d3d11.h>
 #include <openvr.h>
 
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
+#include <thread>
 
 namespace avp::vr {
 namespace {
@@ -35,8 +38,86 @@ DWORD g_lastAttempt = 0;
 bool g_failedPermanently = false;
 HMODULE g_dll = nullptr;
 
+// Wine / Proton (2026-12-09, a Linux player: the mod never attached to SteamVR). There SteamVR's vrserver is a Linux
+// process, which Wine's process snapshot doesn't list, so the vrserver.exe check never passed and openvr_api.dll was
+// never loaded. Wine maps the Linux root to Z:, so the Linux processes are read from Z:\proc\<pid>\comm instead
+// ("vrserver"), still without ever starting SteamVR. Hundreds of entries: a background thread every 2 s, not the
+// game's thread (TryConnect runs from Present).
+bool IsWine()
+{
+    const HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+    return ntdll && GetProcAddress(ntdll, "wine_get_version");
+}
+
+bool LinuxProcessRunning(const char* name)
+{
+    WIN32_FIND_DATAA fd{};
+    HANDLE find = FindFirstFileA("Z:\\proc\\*", &fd);
+    if (find == INVALID_HANDLE_VALUE)
+        return false;
+    bool found = false;
+    do
+    {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] < '0' || fd.cFileName[0] > '9')
+            continue;
+        char path[MAX_PATH];
+        snprintf(path, sizeof(path), "Z:\\proc\\%s\\comm", fd.cFileName);
+        HANDLE f = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (f == INVALID_HANDLE_VALUE)
+            continue;
+        char comm[32] = {};
+        DWORD read = 0;
+        ReadFile(f, comm, sizeof(comm) - 1, &read, nullptr);
+        CloseHandle(f);
+        comm[read < sizeof(comm) ? read : sizeof(comm) - 1] = 0;
+        if (char* nl = std::strchr(comm, '\n'))
+            *nl = 0;
+        found = std::strcmp(comm, name) == 0;
+    } while (!found && FindNextFileA(find, &fd));
+    FindClose(find);
+    return found;
+}
+
+std::atomic<bool> g_linuxVrServer{false};
+
+void StartLinuxVrServerWatch()
+{
+    static bool started = false;
+    if (started)
+        return;
+    started = true;
+    WIN32_FIND_DATAA fd{};
+    HANDLE probe = FindFirstFileA("Z:\\proc\\*", &fd);
+    const bool procVisible = probe != INVALID_HANDLE_VALUE;
+    if (procVisible)
+        FindClose(probe);
+    AVP_LOG(kLog, "running under Wine/Proton: SteamVR is looked for among the Linux processes (Z:\\proc %s)",
+            procVisible ? "readable" : "NOT readable -- SteamVR can't be detected");
+    if (!procVisible)
+        return;
+    std::thread([] {
+        bool last = false;
+        for (;;)
+        {
+            const bool running = LinuxProcessRunning("vrserver");
+            g_linuxVrServer.store(running, std::memory_order_relaxed);
+            if (running != last)
+                AVP_LOG(kLog, "Linux vrserver %s", running ? "running" : "not running");
+            last = running;
+            Sleep(2000);
+        }
+    }).detach();
+}
+
 bool IsVrServerRunning()
 {
+    static const bool wine = IsWine();
+    if (wine)
+    {
+        StartLinuxVrServerWatch();
+        if (g_linuxVrServer.load(std::memory_order_relaxed))
+            return true;
+    }
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE)
         return false;

@@ -23,6 +23,10 @@ what isn't done yet.
 - `openvr_api.dll` (32-bit) from your SteamVR install.
 - Nothing to set in the game: the mod switches the game's controller option on at launch; after that it's yours to
   change.
+- **Linux (Proton): untested.** The mod looks for SteamVR among the Linux processes there (through Wine's `Z:` drive)
+  and loads `openvr_api.dll` once it's running; whether the 32-bit game reaches SteamVR through Proton is unconfirmed.
+  The game needs `WINEDLLOVERRIDES="dxgi=n,b" %command%` in its launch options to load the mod, and the 32-bit Windows
+  `openvr_api.dll` (from the OpenVR SDK's `bin/win32`) next to `AvP_DX11.exe`.
 
 ## Installing
 
