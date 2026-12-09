@@ -30,6 +30,9 @@ using XInputGetStateFn = DWORD(WINAPI*)(DWORD userIndex, XINPUT_STATE* state);
 using XInputGetCapabilitiesFn = DWORD(WINAPI*)(DWORD userIndex, DWORD flags, XINPUT_CAPABILITIES* caps);
 XInputGetStateFn g_original = nullptr;
 XInputGetCapabilitiesFn g_originalCaps = nullptr;
+// The game's last controller listing (HookedEnumDevices) hid every device and gave it the virtual pad: pad 0 is then
+// the motion controllers alone, and a real XInput pad 0 underneath is one of the hidden devices.
+std::atomic<bool> g_virtualPadInUse{false};
 
 SHORT ToThumb(float value)
 {
@@ -54,6 +57,12 @@ DWORD WINAPI Hooked(DWORD userIndex, XINPUT_STATE* state)
     input::PadState vr{};
     if (!input::GetPad(&vr))
         return result;
+    // Hidden controllers reach the game with nothing. 2026-12-09, a PSVR2 player: his Sense controllers are also
+    // Windows gamepads, and Steam Input turned them into an Xbox pad at XInput pad 0. It was hidden from the game's
+    // listing, but its state (stick drift ~5%, Steam Input's button mapping, its packet counter, already near 600,000)
+    // was still merged under the motion controllers here.
+    if (g_virtualPadInUse.load(std::memory_order_relaxed))
+        std::memset(state, 0, sizeof(*state));
 
     XINPUT_GAMEPAD& pad = state->Gamepad;
     // Outer deadzone: VR sticks often don't reach 1.0 in every direction (MOHW, live: Touch right stick peaked at
@@ -250,6 +259,7 @@ HRESULT STDMETHODCALLTYPE HookedEnumDevices(IDirectInput8A* self, DWORD devType,
     const bool vr = g_vrPadMode.load(std::memory_order_relaxed);
     AVP_LOG(kLog, "the game listed its controllers: %d kept, %d hidden%s", c.kept, c.hidden,
             vr && c.kept == 0 ? "; adding the virtual pad" : "");
+    g_virtualPadInUse.store(vr && c.kept == 0, std::memory_order_relaxed);
     if (vr && c.kept == 0)
         AddVirtualPad(callback, ref);
     else if (c.kept > 0)

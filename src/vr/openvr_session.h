@@ -37,6 +37,10 @@ bool IsConnected();
 
 const EyeGeometry& Eye(int eye);
 
+// SteamVR's recommended render size per eye, its resolution setting included (the global slider and the per-app
+// multiplier): IVRSystem::GetRecommendedRenderTargetSize, read again every 2 s. Main thread; false while disconnected.
+bool RecommendedEyeSize(uint32_t* width, uint32_t* height);
+
 // Blocks until the compositor wants the next frame and returns the predicted HMD pose. One call per submitted frame.
 Pose WaitPoses();
 

@@ -6,6 +6,7 @@
 #include "quit_hook.h"
 #include "xinput_hook.h"
 #include "../vr/stereo.h"
+#include "../vr/render_size.h"
 #include "../core/settings.h"
 #include "../core/addresses.h"
 #include "../core/log.h"
@@ -733,19 +734,30 @@ void EndGuiFrame()
 }
 
 // ---- What one eye drew and the other didn't (left-eye-only effects such as blood; game render vs the right eye's) ----
-// Each eye render's draws as (pass, index count, PS texture 0). After the right eye's render the two lists are matched
-// up and what's left over is logged: each kind once, when first seen, and how often each came up in a summary every
-// 30 s. A draw found in both eyes with a different texture is logged as that. (2026-11-02: the per-pass counts this
-// replaces hit their 400-line cap within minutes, on a pair of left-only quads present every frame.) Each eye culls
-// for itself, so a few one-eye draws in the 3D passes are normal.
+// Each eye render's draws as (pass, index count, PS texture 0, the game function that issued it). After the right eye's
+// render the two lists are matched up and what's left over is logged: each kind once, when first seen, and how often
+// each came up in a summary every 30 s, most frequent first. A draw found in both eyes with a different texture is
+// logged as that. (2026-11-02: the per-pass counts this replaces hit their 400-line cap within minutes, on a pair of
+// left-only quads present every frame.) Each eye culls for itself, so a few one-eye draws in the 3D passes are normal.
+// Each draw keeps the first few exe return addresses on its stack (the game functions that issued it, nearest first;
+// a stack scan, so a stale value can slip in), logged with each new kind (2026-11-04: a left-only particle batch, blood
+// on the ground, was found in the late scene pass but its emitter couldn't be told apart statically).
+// A kind = side, pass, texture and the issuing function (not the index count: culling and particle batches change it
+// every frame; 2026-11-08 a table keyed by count filled with culling noise in 2.5 minutes), with the counts' range.
+// "alone" = frames where the other eye made no draw at all from that function with that pass and texture: the mark of
+// something not rendered in one eye (culling noise has the same kind in both eyes). Kinds unseen for a summary period
+// are dropped, so the table never stays full.
 constexpr int kEyeDrawMax = 4096;
 constexpr int kEyeKindMax = 512;
-constexpr int kEyeSummaryLines = 16;
+constexpr int kEyeSummaryLines = 20;
 constexpr DWORD kEyeSummaryMs = 30000;
+constexpr int kEyeChainDepth = 6;
+constexpr int kEyeChainScan = 384; // stack dwords scanned
 struct EyeDraw
 {
     uint32_t pass, count;
     ID3D11ShaderResourceView* srv; // a reference held until CompareEyes
+    uint32_t chain[kEyeChainDepth];
 };
 EyeDraw g_eyeDraws[2][kEyeDrawMax];
 int g_eyeDrawCount[2] = {};
@@ -759,23 +771,246 @@ enum EyeSide : uint32_t
 };
 struct EyeKind
 {
-    uint32_t side, pass, count;
-    uintptr_t srv;          // left's, or the only one's
-    uint32_t frames;        // since the last summary
+    uint32_t side, pass;
+    uintptr_t srv;               // left's, or the only one's
+    uint32_t caller;             // chain[0]
+    uint32_t minCount, maxCount; // since the last summary
+    uint32_t frames;             // since the last summary
+    uint32_t alone; // of those, frames the other eye had nothing from the caller (pass and texture alike)
 };
 EyeKind g_eyeKinds[kEyeKindMax];
 int g_eyeKindCount = 0;
 
-void NoteEyeDraw(uint32_t pass, uint32_t count)
+// Exe return addresses from esp up, within this thread's stack (no reads past its base).
+void CaptureChain(uintptr_t esp, uint32_t* chain)
+{
+    std::memset(chain, 0, sizeof(uint32_t) * kEyeChainDepth);
+    const uintptr_t base = reinterpret_cast<uintptr_t>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+    int n = 0;
+    for (int i = 0; i < kEyeChainScan && n < kEyeChainDepth; ++i)
+    {
+        const uintptr_t a = esp + i * 4;
+        if (a + 4 > base)
+            break;
+        const uint32_t v = *reinterpret_cast<const uint32_t*>(a);
+        if (v >= kExeCodeBegin && v < kExeCodeEnd)
+            chain[n++] = v;
+    }
+}
+
+// ---- Particle emitters drawn in one eye only (2026-11-09) ----
+// The acid of a dissolving Alien (and blood on the ground) is a particle manager draw the right eye's render never
+// makes: 00666450 (the draw at 006682B3) <- 00600840 (returns to 00600872) <- 00604CD0 (the group draw, returns to
+// 00604DD7) <- 006013C0 (the emitter's draw, vtable 008CFB6C slot 1) <- 00606DA0's loop. Statically every gate on that
+// path reads state shared by both renders (the visibility masks are cached per g_FrameCounter), so the gate that fails
+// is read live: at each such draw the group is the ESI 00600840 saved, 0x14 above its 00600872 return slot (with
+// 00604DD7 at +0x18), and the owner (what View_ComputeVisibilityMask tests) is the group's first field. Per eye the
+// drawn groups are kept; a group drawn in one eye only gets its gates logged as they were at that draw and after the
+// right eye's render. Owner: +0x04 state, +0x14 flags (bit per view, 0x20 = skip the zone test), +0x16 / +0x17 the
+// cached visibility masks (fine / coarse), +0x44 their frame, +0x104 flags (0x20 skips the draw), +0x108 groups.
+// Group: +0x68 count, +0x70 / +0x74 must be set, +0x74 = material (+0x50 type, 0xB = deferred; +0x84 != -1; +0x8C).
+struct EmitterGates
+{
+    uint32_t frame; // g_FrameCounter when read
+    uint32_t ownerVtbl, state, flags14, masks, maskFrame, flags104, groups;
+    uint32_t count, f70, material, matType, mat84, mat8C;
+    float fade[4]; // material +0x70 / +0x74 near fade, +0x78 / +0x7C far fade (distance from the eye, per particle)
+};
+struct EmitterDraw
+{
+    uintptr_t group, owner;
+    uint32_t indices; // this eye's draws of the group, summed
+    EmitterGates atDraw;
+};
+constexpr int kEmitterMax = 256;
+EmitterDraw g_emitterDraws[2][kEmitterMax];
+int g_emitterCount[2] = {};
+
+uint32_t ReadU32(uintptr_t a) { return *reinterpret_cast<const uint32_t*>(a); }
+
+bool ReadEmitterGates(uintptr_t group, uintptr_t owner, EmitterGates* g)
+{
+    __try
+    {
+        g->frame = static_cast<uint32_t>(Global<int>(addr::g_FrameCounter));
+        g->ownerVtbl = ReadU32(owner);
+        g->state = ReadU32(owner + 0x04);
+        g->flags14 = *reinterpret_cast<const uint16_t*>(owner + 0x14);
+        g->masks = *reinterpret_cast<const uint16_t*>(owner + 0x16); // low byte +0x16, high byte +0x17
+        g->maskFrame = ReadU32(owner + 0x44);
+        g->flags104 = ReadU32(owner + 0x104);
+        g->groups = ReadU32(owner + 0x108);
+        g->count = ReadU32(group + 0x68);
+        g->f70 = ReadU32(group + 0x70);
+        g->material = ReadU32(group + 0x74);
+        g->matType = g->mat84 = g->mat8C = 0;
+        g->fade[0] = g->fade[1] = g->fade[2] = g->fade[3] = 0.0f;
+        if (g->material)
+        {
+            g->matType = ReadU32(g->material + 0x50);
+            g->mat84 = ReadU32(g->material + 0x84);
+            g->mat8C = ReadU32(g->material + 0x8C);
+            for (int i = 0; i < 4; ++i)
+                g->fade[i] = *reinterpret_cast<const float*>(g->material + 0x70 + 4 * i);
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+bool ReadOwner(uintptr_t group, uintptr_t* owner)
+{
+    __try
+    {
+        *owner = ReadU32(group);
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return false;
+    }
+}
+
+void NoteEmitterDraw(uintptr_t esp, uint32_t count)
+{
+    const uintptr_t base = reinterpret_cast<uintptr_t>(reinterpret_cast<NT_TIB*>(NtCurrentTeb())->StackBase);
+    for (int i = 0; i < kEyeChainScan; ++i)
+    {
+        const uintptr_t a = esp + i * 4;
+        if (a + 0x1C > base)
+            return;
+        if (ReadU32(a) != 0x00600872)
+            continue;
+        if (ReadU32(a + 0x18) != 0x00604DD7)
+            return; // not the group draw's frame
+        const uintptr_t group = ReadU32(a + 0x14);
+        const int eye = g_secondRender ? 1 : 0;
+        for (int k = 0; k < g_emitterCount[eye]; ++k)
+            if (g_emitterDraws[eye][k].group == group)
+            {
+                g_emitterDraws[eye][k].indices += count; // a group can take several draws
+                return;
+            }
+        uintptr_t owner = 0;
+        if (g_emitterCount[eye] >= kEmitterMax || group < 0x10000 || !ReadOwner(group, &owner) || owner < 0x10000)
+            return;
+        EmitterDraw& d = g_emitterDraws[eye][g_emitterCount[eye]];
+        if (!ReadEmitterGates(group, owner, &d.atDraw))
+            return;
+        d.group = group;
+        d.owner = owner;
+        d.indices = count;
+        ++g_emitterCount[eye];
+        return;
+    }
+}
+
+void GatesText(const EmitterGates& g, char* out, size_t n)
+{
+    _snprintf_s(out, n, _TRUNCATE,
+                "frame %u: owner vtbl %08X state %u flags14 %04X masks fine %02X coarse %02X (frame %u) flags104 %08X "
+                "groups %08X; group count %u +70 %08X material %08X (type %u, +84 %08X, +8C %08X, fades near %.1f..%.1f "
+                "far %.1f..%.1f)",
+                g.frame, g.ownerVtbl, g.state, g.flags14, g.masks & 0xFF, g.masks >> 8, g.maskFrame, g.flags104,
+                g.groups, g.count, g.f70, g.material, g.matType, g.mat84, g.mat8C, g.fade[0], g.fade[1], g.fade[2],
+                g.fade[3]);
+}
+
+// After the right eye's render: the groups drawn in one eye only. And as a baseline, each particle material the first
+// time a group of it is drawn in both eyes (2026-11-09: so a machine where the acid shows in both eyes logs what its
+// gates look like when it works; the material's type and +8C flags are game data, alike on every machine).
+void CompareEmitters()
+{
+    static DWORD lastLog = 0;
+    static int logged = 0;
+    static uintptr_t baselined[128];
+    static int baselinedCount = 0;
+    const DWORD now = GetTickCount();
+    for (int k = 0; k < g_emitterCount[0]; ++k)
+    {
+        const EmitterDraw& d = g_emitterDraws[0][k];
+        const EmitterDraw* r = nullptr;
+        for (int m = 0; m < g_emitterCount[1] && !r; ++m)
+            if (g_emitterDraws[1][m].group == d.group)
+                r = &g_emitterDraws[1][m];
+        const uintptr_t material = d.atDraw.material;
+        if (!r || baselinedCount >= 128)
+            continue;
+        bool seen = false;
+        for (int b = 0; b < baselinedCount && !seen; ++b)
+            seen = baselined[b] == material;
+        if (seen)
+            continue;
+        baselined[baselinedCount++] = material;
+        char a[320], b[320];
+        GatesText(d.atDraw, a, sizeof(a));
+        GatesText(r->atDraw, b, sizeof(b));
+        AVP_LOG(kLog, "particle material %08X first drawn in both eyes (group %08X): left %u indices, right %u", material,
+                d.group, d.indices, r->indices);
+        AVP_LOG(kLog, "    left draw %s", a);
+        AVP_LOG(kLog, "    right draw %s", b);
+    }
+    for (int e = 0; e < 2; ++e)
+    {
+        for (int k = 0; k < g_emitterCount[e]; ++k)
+        {
+            const EmitterDraw& d = g_emitterDraws[e][k];
+            bool inOther = false;
+            for (int m = 0; m < g_emitterCount[1 - e] && !inOther; ++m)
+                inOther = g_emitterDraws[1 - e][m].group == d.group;
+            if (inOther)
+                continue;
+            // The first 40, then one a second.
+            if (logged >= 40 && now - lastLog < 1000)
+                continue;
+            EmitterGates after{};
+            const bool ok = ReadEmitterGates(d.group, d.owner, &after);
+            char a[320], b[320];
+            GatesText(d.atDraw, a, sizeof(a));
+            if (ok)
+                GatesText(after, b, sizeof(b));
+            else
+                _snprintf_s(b, sizeof(b), _TRUNCATE, "unreadable");
+            AVP_LOG(kLog, "particle group %08X (owner %08X) drawn in the %s eye only (%u indices): at its draw %s",
+                    d.group, d.owner, e == 0 ? "left" : "right", d.indices, a);
+            AVP_LOG(kLog, "    after the right eye's render %s", b);
+            ++logged;
+            lastLog = now;
+        }
+    }
+    g_emitterCount[0] = g_emitterCount[1] = 0;
+}
+
+void NoteEyeDraw(uint32_t pass, uint32_t count, uintptr_t esp)
 {
     const int eye = g_secondRender ? 1 : 0;
+    uint32_t chain[kEyeChainDepth];
+    CaptureChain(esp, chain);
+    // The particle draw's own call site (inside 00666450): only then the deeper scan for its group (most draws aren't).
+    if (chain[0] == 0x006682B3)
+        NoteEmitterDraw(esp, count);
     if (g_eyeDrawCount[eye] >= kEyeDrawMax)
         return;
     if (g_srv0)
         g_srv0->AddRef(); // bound right now, so alive
-    g_eyeDraws[eye][g_eyeDrawCount[eye]++] = {pass, count, g_srv0};
+    EyeDraw& d = g_eyeDraws[eye][g_eyeDrawCount[eye]++];
+    d.pass = pass;
+    d.count = count;
+    d.srv = g_srv0;
+    std::memcpy(d.chain, chain, sizeof(chain));
 }
 
+void ChainText(const uint32_t* chain, char* out, size_t n)
+{
+    int used = _snprintf_s(out, n, _TRUNCATE, "drawn from");
+    for (int i = 0; i < kEyeChainDepth && chain[i] && used >= 0 && static_cast<size_t>(used) < n; ++i)
+        used += _snprintf_s(out + used, n - used, _TRUNCATE, " %08X", chain[i]);
+}
+
+// Draws are matched across the eyes on pass, count and texture (not the caller: a stale stack value can differ).
 bool EyeDrawLess(const EyeDraw& a, const EyeDraw& b)
 {
     if (a.pass != b.pass)
@@ -783,6 +1018,29 @@ bool EyeDrawLess(const EyeDraw& a, const EyeDraw& b)
     if (a.count != b.count)
         return a.count < b.count;
     return reinterpret_cast<uintptr_t>(a.srv) < reinterpret_cast<uintptr_t>(b.srv);
+}
+
+// (pass, texture, caller) of each draw of one eye, sorted: does the other eye have any draw from there?
+struct EyeSource
+{
+    uint32_t pass;
+    uintptr_t srv;
+    uint32_t caller;
+    bool operator<(const EyeSource& o) const
+    {
+        if (pass != o.pass)
+            return pass < o.pass;
+        if (srv != o.srv)
+            return srv < o.srv;
+        return caller < o.caller;
+    }
+};
+EyeSource g_eyeSources[2][kEyeDrawMax];
+
+bool EyeHasSource(int eye, const EyeDraw& d)
+{
+    const EyeSource key{d.pass, reinterpret_cast<uintptr_t>(d.srv), d.chain[0]};
+    return std::binary_search(g_eyeSources[eye], g_eyeSources[eye] + g_eyeDrawCount[eye], key);
 }
 
 void TextureText(ID3D11ShaderResourceView* v, char* out, size_t n)
@@ -811,47 +1069,69 @@ const char* EyeSideName(uint32_t side)
     return side == kLeftOnly ? "left eye only" : side == kRightOnly ? "right eye only" : "both eyes, textures differ";
 }
 
-void NoteEyeKind(uint32_t side, const EyeDraw& d, const EyeDraw* other)
+void NoteEyeKind(uint32_t side, const EyeDraw& d, const EyeDraw* other, bool alone)
 {
     const uintptr_t srv = reinterpret_cast<uintptr_t>(d.srv);
     for (int i = 0; i < g_eyeKindCount; ++i)
     {
         EyeKind& k = g_eyeKinds[i];
-        if (k.side == side && k.pass == d.pass && k.count == d.count && k.srv == srv)
+        if (k.side == side && k.pass == d.pass && k.srv == srv && k.caller == d.chain[0])
         {
+            if (!k.frames || d.count < k.minCount)
+                k.minCount = d.count;
+            if (!k.frames || d.count > k.maxCount)
+                k.maxCount = d.count;
             ++k.frames;
+            k.alone += alone ? 1 : 0;
             return;
         }
     }
     if (g_eyeKindCount >= kEyeKindMax)
     {
-        static bool full = false;
-        if (!full)
-            AVP_LOG(kLog, "one-eye draws: %d kinds seen, no more are tracked", kEyeKindMax);
-        full = true;
+        static DWORD lastFull = 0;
+        const DWORD now = GetTickCount();
+        if (now - lastFull >= kEyeSummaryMs)
+        {
+            AVP_LOG(kLog, "one-eye draws: %d kinds tracked, new ones skipped until the next summary drops unseen ones",
+                    kEyeKindMax);
+            lastFull = now;
+        }
         return;
     }
-    g_eyeKinds[g_eyeKindCount++] = {side, d.pass, d.count, srv, 1};
-    char tex[96], tex2[96];
+    g_eyeKinds[g_eyeKindCount++] = {side, d.pass, srv, d.chain[0], d.count, d.count, 1, alone ? 1u : 0u};
+    char tex[96], tex2[96], chain[96];
     TextureText(d.srv, tex, sizeof(tex));
+    ChainText(d.chain, chain, sizeof(chain));
     if (other)
     {
         TextureText(other->srv, tex2, sizeof(tex2));
-        AVP_LOG(kLog, "one-eye draw (new): %s, pass '%s', %u indices: left texture %s, right %s", EyeSideName(side),
-                HudPassLabel(static_cast<int>(d.pass)), d.count, tex, tex2);
+        char chain2[96];
+        ChainText(other->chain, chain2, sizeof(chain2));
+        AVP_LOG(kLog, "one-eye draw (new): %s, pass '%s', %u indices: left texture %s, right %s; left %s, right %s",
+                EyeSideName(side), HudPassLabel(static_cast<int>(d.pass)), d.count, tex, tex2, chain, chain2);
     }
     else
-        AVP_LOG(kLog, "one-eye draw (new): %s, pass '%s', %u indices, texture %s", EyeSideName(side),
-                HudPassLabel(static_cast<int>(d.pass)), d.count, tex);
+        AVP_LOG(kLog, "one-eye draw (new): %s%s, pass '%s', %u indices, texture %s, %s", EyeSideName(side),
+                alone ? " (nothing from there in the other eye)" : "", HudPassLabel(static_cast<int>(d.pass)),
+                d.count, tex, chain);
 }
 
 // After the right eye's render.
 void CompareEyes()
 {
+    CompareEmitters();
     static int unmatched[2][kEyeDrawMax];
     int unmatchedCount[2] = {};
     for (int e = 0; e < 2; ++e)
+    {
         std::sort(g_eyeDraws[e], g_eyeDraws[e] + g_eyeDrawCount[e], EyeDrawLess);
+        for (int k = 0; k < g_eyeDrawCount[e]; ++k)
+        {
+            const EyeDraw& d = g_eyeDraws[e][k];
+            g_eyeSources[e][k] = {d.pass, reinterpret_cast<uintptr_t>(d.srv), d.chain[0]};
+        }
+        std::sort(g_eyeSources[e], g_eyeSources[e] + g_eyeDrawCount[e]);
+    }
     int i = 0, j = 0;
     while (i < g_eyeDrawCount[0] || j < g_eyeDrawCount[1])
     {
@@ -878,11 +1158,14 @@ void CompareEyes()
                 match = &r;
             }
         }
-        NoteEyeKind(match ? kTextureDiffers : kLeftOnly, l, match);
+        NoteEyeKind(match ? kTextureDiffers : kLeftOnly, l, match, !match && !EyeHasSource(1, l));
     }
     for (int b = 0; b < unmatchedCount[1]; ++b)
         if (!paired[b])
-            NoteEyeKind(kRightOnly, g_eyeDraws[1][unmatched[1][b]], nullptr);
+        {
+            const EyeDraw& r = g_eyeDraws[1][unmatched[1][b]];
+            NoteEyeKind(kRightOnly, r, nullptr, !EyeHasSource(0, r));
+        }
 
     static DWORD lastSummary = GetTickCount();
     static uint32_t frames = 0;
@@ -895,15 +1178,37 @@ void CompareEyes()
         for (int k = 0; k < g_eyeKindCount; ++k)
             kinds += g_eyeKinds[k].frames ? 1 : 0;
         if (kinds)
-            AVP_LOG(kLog, "one-eye draws, last 30 s (%u frames compared): %d kind(s)", frames, kinds);
-        for (int k = 0; k < g_eyeKindCount; ++k)
+            AVP_LOG(kLog, "one-eye draws, last 30 s (%u frames compared): %d kind(s), most frequent first", frames,
+                    kinds);
+        // The most frequent first (selection over a small table).
+        static bool shown[kEyeKindMax];
+        std::memset(shown, 0, sizeof(bool) * g_eyeKindCount);
+        for (; lines < kEyeSummaryLines; ++lines)
         {
-            EyeKind& e = g_eyeKinds[k];
-            if (e.frames && lines++ < kEyeSummaryLines)
-                AVP_LOG(kLog, "  %s, pass '%s', %u indices, texture %p: %u times", EyeSideName(e.side),
-                        HudPassLabel(static_cast<int>(e.pass)), e.count, reinterpret_cast<void*>(e.srv), e.frames);
-            e.frames = 0;
+            int best = -1;
+            for (int k = 0; k < g_eyeKindCount; ++k)
+                if (!shown[k] && g_eyeKinds[k].frames && (best < 0 || g_eyeKinds[k].frames > g_eyeKinds[best].frames))
+                    best = k;
+            if (best < 0)
+                break;
+            shown[best] = true;
+            const EyeKind& e = g_eyeKinds[best];
+            AVP_LOG(kLog,
+                    "  %s, pass '%s', %u-%u indices, texture %p, from %08X: %u frames (%u with nothing from there in "
+                    "the other eye)",
+                    EyeSideName(e.side), HudPassLabel(static_cast<int>(e.pass)), e.minCount, e.maxCount,
+                    reinterpret_cast<void*>(e.srv), e.caller, e.frames, e.alone);
         }
+        // Kinds unseen in this period are dropped (their slots reused); the rest start counting again.
+        int kept = 0;
+        for (int k = 0; k < g_eyeKindCount; ++k)
+            if (g_eyeKinds[k].frames)
+            {
+                g_eyeKinds[kept] = g_eyeKinds[k];
+                g_eyeKinds[kept].frames = g_eyeKinds[kept].alone = 0;
+                ++kept;
+            }
+        g_eyeKindCount = kept;
         frames = 0;
     }
     for (int e = 0; e < 2; ++e)
@@ -936,7 +1241,7 @@ bool HudBeforeDraw(ID3D11DeviceContext* c, uintptr_t esp, UINT count, UINT start
     const int pass = inEye ? CurrentHudPass(esp) : -1;
     const int passKey = pass >= 0 ? pass : kHidePassUnlisted;
     if (inEye)
-        NoteEyeDraw(static_cast<uint32_t>(passKey), count);
+        NoteEyeDraw(static_cast<uint32_t>(passKey), count, esp);
     if (passKey != g_curPass)
     {
         g_curPass = passKey;
@@ -1270,7 +1575,9 @@ HRESULT STDMETHODCALLTYPE Hook_Present(IDXGISwapChain* sc, UINT sync, UINT flags
     KeepGamePadEnabled();
     fp::OnPresent(reinterpret_cast<ID3D11DeviceContext*>(Global<uintptr_t>(addr::g_D3DContext)));
     stereo::OnPresent(sc, syncInterval); // VR: second eye render + submit, or the flat screen
-    return g_realPresent(sc, syncInterval, flags);
+    const HRESULT hr = g_realPresent(sc, syncInterval, flags);
+    render_size::AfterPresent(sc); // between frames: the game's resize to SteamVR's size, if due
+    return hr;
 }
 
 template <typename T>
@@ -1324,6 +1631,7 @@ void ProbeThread()
             HookVtableEntry(ctx, kCtxOMSetRenderTargets, reinterpret_cast<void*>(&Hook_OMSetRenderTargets),
                             &g_realOMSetRenderTargets, "OMSetRenderTargets");
             HookVtableEntry(swap, kSwapPresent, reinterpret_cast<void*>(&Hook_Present), &g_realPresent, "Present");
+            render_size::Install(swap);
             return;
         }
         Sleep(500);

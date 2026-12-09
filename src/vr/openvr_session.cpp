@@ -139,6 +139,28 @@ void TryConnect()
 
 bool IsConnected() { return g_compositor != nullptr; }
 
+bool RecommendedEyeSize(uint32_t* width, uint32_t* height)
+{
+    static uint32_t w = 0, h = 0;
+    static DWORD lastRead = 0;
+    if (!g_system || !g_compositor)
+        return false;
+    const DWORD now = GetTickCount();
+    if (w == 0 || now - lastRead >= 2000)
+    {
+        lastRead = now;
+        uint32_t nw = 0, nh = 0;
+        g_system->GetRecommendedRenderTargetSize(&nw, &nh);
+        if (nw && nh && (nw != w || nh != h))
+            AVP_LOG(kLog, "SteamVR recommended render size per eye: %ux%u (with its resolution setting)", nw, nh);
+        if (nw && nh)
+            w = nw, h = nh;
+    }
+    *width = w;
+    *height = h;
+    return w && h;
+}
+
 void ShutdownForExit(const char* why)
 {
     static bool done = false;

@@ -85,6 +85,7 @@
     <ClCompile Include="hooks\snapshot.cpp" />
     <ClCompile Include="hooks\d3d_probe.cpp" />
     <ClCompile Include="vr\openvr_session.cpp" />
+    <ClCompile Include="vr\render_size.cpp" />
     <ClCompile Include="vr\stereo.cpp" />
     <ClCompile Include="vr\dashboard.cpp" />
     <ClCompile Include="vr\vr_input.cpp" />
@@ -118,6 +119,7 @@
     <ClInclude Include="hooks\snapshot.h" />
     <ClInclude Include="hooks\d3d_probe.h" />
     <ClInclude Include="vr\openvr_session.h" />
+    <ClInclude Include="vr\render_size.h" />
     <ClInclude Include="vr\stereo.h" />
     <ClInclude Include="vr\dashboard.h" />
     <ClInclude Include="vr\vr_input.h" />

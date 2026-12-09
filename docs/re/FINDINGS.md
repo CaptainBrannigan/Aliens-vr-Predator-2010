@@ -86,7 +86,9 @@ Look-controller base class: vtable `0091FAB8` (ctor `FUN_0069e570`, registers `C
 Intermediate `00920D70` (ctor `006AB140`), then one class per species, made by `FUN_0081A800` (which recreates the
 player's controller whenever the connected-pad count changes, stored at `playerEntity+0x30`): **Predator `00923C88`,
 Alien `009220F8`, Marine `00922E40`** (live 2026-10-17; `g_PlayerSpecies` `009D4BA0` = 0 / 1 / 2). Every instance has
-`ctrl+0x60` pointing at `ctrl+0x30` or `ctrl+0x48` (the shadow-vtable validator).
+`ctrl+0x60` pointing at `ctrl+0x30` or `ctrl+0x48` (the shadow-vtable validator). `ctrl+0x04` (and a camera
+component's `+0x04`) is the owner's entity id, not a pointer: ids count up from `00989680` (10,000,000) with each spawn,
+odd values included (2026-12-09, a multiplayer log: checking it as an aligned pointer rejected ~3 respawns in 4).
 
 **Live (2026-10-17, log-only shadow hook on `+0x9C`, `src/hooks/look_probe.cpp`) — corrections to the table below:**
 - `SetLookDirection` runs ~115 times a second (every rendered frame), always from `UpdateLook` (`006ADE3A`).
@@ -403,8 +405,37 @@ a moved camera. Two full renders per frame at 60 fps (4K, vsync); draws and view
   the level loader (another thread, creating the next level's GPU resources) waited on it forever: every load after
   the first of a session sat on an animating loading screen. `avpvr_stereo.log` prints the recursion count (1 =
   balanced: the game's own, left after Present).
+- **Resolution (2026-11-17, static):** every game target is the backbuffer's size; there's no render scale.
+  `g_BackBufferWidth/Height` (`00A25814`/`00A25818`) start as `GetSystemMetrics` (or `00A208AC`/`00A208B0` when
+  `00A208A1` is set, `FUN_00642680`), feed `D3D_CreateDeviceAndSwapChain`, and the resize `D3D_ResizeSwapChain`
+  (`0066C340`, cdecl width, height, fullscreen) re-reads them after `ResizeBuffers` to rebuild the targets
+  (`FUN_00669E10`, which also sets `g_ScreenWidth/Height`) and run the resize callbacks (`00A258BC`). Windowed, it keeps
+  the swap chain's current size (GetDesc). `vr/render_size.cpp` uses this for "Resolution from SteamVR".
 - Projection: `Cam_BuildProjection` (`004FA900`) takes the horizontal scale from the global `g_ProjectionAspect`
   (`009CCD54`), not `cam+0xE4`, so each eye writes its aspect there (and the game's value goes back on flat frames).
+- **Blood in the left eye only (2026-11-04, a Virtual Desktop user's `avpvr_d3d.log`, Marine "Jungle" mission, the
+  skinned body):** one draw the right eye's render never makes. It's in the late scene pass (`005FF120`), PS texture 0 =
+  a 512x512 format-78 texture, and grows one quad (6 indices) at a time from 6 to 90 indices over ~5 s, as blood drops
+  land. Other particle batches are drawn in both eyes (counts differ by a quad: each eye culls its own particles).
+  Leads, not confirmed: the particle manager object at `009CF118` (draw `00606DA0`, called from `00606F60`, which is
+  gated on `009EA243`; it iterates the emitters and calls each one's virtual draw). Its deferred list (entries at
+  `009CF138`, count at `009CF238`, at most 64; appended by `00606620` from the entry drawer `00604CD0`, drawn and
+  emptied by `006065A0`) is filled during each render, so it isn't the cause. The one-eye logger now records each
+  draw's exe call chain, to name the emitter's draw on the next log. Chains seen in both eyes (2026-11-08, another VD
+  user, Marine mission 1): the particle manager `006682B3 <- 00600872 <- 00604DD7 <- 006013FE <- 00606E51`, and the
+  `005F88A0` list `006633D6 <- 005F8580 <- 005F83B7 <- 006635AA <- 005FF136`; that log missed the blood (kind table full
+  of culling noise after 2.5 min; kinds are now keyed by caller instead of index count, and unseen ones dropped).
+  **Acid (2026-11-09, K1T0's log, Marine mission 2, the Alien that drags you, dissolving):** left eye only, texture
+  512x512 format 78, ~37 kinds and none right-only, drawn from `006682B3` (inside the particle draw `00666450`) `<-
+  00600872` (`00600840`, the immediate draw: `View_ComputeVisibilityMask(1)` on the group's owner, then the material's
+  +0x84 != -1) `<- 00604DD7` (`00604CD0`, the group draw) `<- 006013FE` (`006013C0`, the emitter's draw: vtable
+  `008CFB6C` slot 1; slot 2 `00603B40` is its per-frame update, by `g_FrameDt`) `<- 00606E51` (`00606DA0`'s loop, the
+  non-type-3 branch; type 3 objects remove themselves from the list when drawn). Other emitters take the same path in
+  both eyes. `View_ComputeVisibilityMask` caches per object by `g_FrameCounter` (`obj+0x44`), which only advances in
+  the timer update `FUN_00525FA0` (from `008090D0`), not between the renders, so its masks are shared; the frustum
+  test `FUN_004E69D0` uses `g_CurViewCamera`, the zone test `FUN_0060C4E0` (skipped by `Visibility.RenderEverything`).
+  No static gate explains a one-eye skip yet: `d3d_probe.cpp` now logs, for each particle group drawn in one eye only,
+  its owner's and its own gates at that draw and after the right eye's render.
 
 ---
 

@@ -64,6 +64,11 @@ To remove the mod, delete `dxgi.dll` from the game folder.
   (also the multiplayer menu, which doesn't pause the game).
 - The **Alien's fisheye** lens effect is off in VR by default (it warps each eye's image on its own); the setting
   "Screen warp effects" brings it back.
+- **Resolution from SteamVR** (setting "Resolution from SteamVR", experimental, off by default): while VR runs, the
+  game's resolution follows SteamVR's resolution for the game (its slider and per-app setting), so each eye gets the
+  pixels SteamVR asks for, whatever your monitor's resolution. The game resizes itself; turning the setting off or
+  closing SteamVR puts its own resolution back, and the row below the setting shows the size in use. Needs the game in
+  windowed mode, and the monitor shows the game stretched meanwhile.
 
 ### Head tracking
 - **Head look:** your head aims, for all three species; the right stick turns smoothly. The view stays upright on

@@ -23,6 +23,11 @@ float RoomScaleStepDistance();
 float RoomScaleStepSpeed();
 bool EyeFovBetweenFrames(); // view 0 between frames: the game camera's pose with the eyes' field of view (vs. its own)
 bool ScreenWarp(); // screen warp effects (the Alien's fisheye) also in VR (hooks/screen_warp.h); off: skipped there
+// The game's resolution follows SteamVR's recommended eye size, its resolution setting included, while VR runs
+// (vr/render_size.h). One setting for all species. ResolutionFromSteamVr, default off (experimental).
+bool ResolutionFromSteamVr();
+// Its dashboard row's text (copied). Any thread.
+void SetRenderSizeStatus(const char* text);
 bool HudPanel();       // HUD squeezed into a panel (off = the game's full-view HUD, corners cut off)
 float HudWidthDeg();   // panel width (16:9)
 float HudDistance();   // metres: the eyes converge on the panel at this distance

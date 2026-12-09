@@ -55,6 +55,12 @@ constexpr uintptr_t Render_FinishAndPresent      = 0x0067BF00;
 constexpr uintptr_t D3D_PresentFrame             = 0x0066A840;
 constexpr uintptr_t D3D_CreateDeviceAndSwapChain = 0x0066C060;
 constexpr uintptr_t D3D_HandleModeChange         = 0x0066C580;
+// void __cdecl(int width, int height, int fullscreen): the swap chain resize. Releases the targets (FUN_0066A590(0)),
+// GetDesc; fullscreen: picks the display mode for width x height (0 = g_BackBufferWidth/Height) and ResizeTarget;
+// stores the size in g_BackBufferWidth/Height, ResizeBuffers(2, that size, R8G8B8A8_UNORM_SRGB), then reads those two
+// globals again to rebuild every target (FUN_00669E10) and runs the resize callbacks (list at 00A258BC). Windowed: the
+// size is the swap chain's current one.
+constexpr uintptr_t D3D_ResizeSwapChain          = 0x0066C340;
 // In-game frame (state function at 00812330): Frame_BeginFrame(1); Frame_RenderScene(); end-frame/present.
 constexpr uintptr_t Frame_BeginFrame             = 0x00808DA0; // cdecl(char clear): view 0 current, render states
 constexpr uintptr_t Frame_RenderScene            = 0x0080A440; // cdecl(): Scene_RenderFrame(*(0x00A71C50))
@@ -230,6 +236,7 @@ constexpr uintptr_t g_BackBufferWidth      = 0x00A25814; // int
 constexpr uintptr_t g_BackBufferHeight     = 0x00A25818; // int
 constexpr uintptr_t g_ScreenWidth          = 0x009FAAFC; // int
 constexpr uintptr_t g_ScreenHeight         = 0x009FAB00; // int
+constexpr uintptr_t g_GameFullscreen       = 0x00A20859; // byte, the game's fullscreen choice (swap chain Windowed = !it)
 constexpr uintptr_t g_VSync                = 0x009CFB69; // byte
 constexpr uintptr_t g_FrameDt              = 0x009E1494; // float
 constexpr uintptr_t g_FrameCounter         = 0x009E1480; // int, keys per-frame caches (visibility masks, job joins)

@@ -4,6 +4,8 @@
 #include "../core/addresses.h"
 #include "../core/dev_flags.h"
 #include "../core/log.h"
+#include "../vr/openvr_session.h"
+#include "../vr/stereo.h"
 
 #include <windows.h>
 
@@ -63,12 +65,15 @@ bool ValidateCameraComponent(uintptr_t object)
 }
 
 // A look controller (addresses.h vt_LookCtrl*): ctrl+0x60 points at its own embedded input mapping, ctrl+0x30 or
-// ctrl+0x48 (LookCtrl_Ctor sets the first, LookCtrl_Update switches between them); +0x04 is the owner.
+// ctrl+0x48 (LookCtrl_Ctor sets the first, LookCtrl_Update switches between them); +0x04 is the owner's entity id, not
+// a pointer: it only has to be set. (2026-12-09: it was checked as a pointer, 4-byte aligned. The ids count up from
+// 00989680 (10,000,000) with each spawn, so in multiplayer about 3 respawns in 4 got an odd id, their look controller
+// was never taken over, and head aim and the gun on the controllers stopped until the next lucky respawn.)
 bool ValidateLookController(uintptr_t object)
 {
     uint32_t mapping = 0, owner = 0;
     return SafeRead32(object + 0x60, &mapping) && (mapping == object + 0x30 || mapping == object + 0x48) &&
-           SafeRead32(object + 0x04, &owner) && IsUserPointer(owner);
+           SafeRead32(object + 0x04, &owner) && owner != 0;
 }
 
 // A ranged weapon (addresses.h vt_RangedWeapons): the base ctor (007B3D40) always sets bit 0x80 in the flags at +0x80,
@@ -93,17 +98,22 @@ bool ValidateScreenWarp(uintptr_t object)
     return nameOk && f == f && f > -1000.0f && f < 1000.0f;
 }
 
-// Logs a candidate's identifying fields the first time it's seen (capped), with the validation verdict.
+// Logs a candidate's identifying fields the first time it's seen with that verdict, with the verdict. The last 256 are
+// remembered (a ring: a new object at a reused address, or one that changes verdict, is logged again; 2026-12-09: a
+// fixed table of the first 128 stopped all candidate lines a few minutes into a session).
 void LogCandidateOnce(const char* className, uintptr_t object, bool valid)
 {
-    static uintptr_t seen[128];
-    static int seenCount = 0;
+    constexpr int kRing = 256;
+    static uintptr_t seen[kRing];
+    static bool seenValid[kRing];
+    static int seenCount = 0, next = 0;
     for (int i = 0; i < seenCount; ++i)
-        if (seen[i] == object)
+        if (seen[i] == object && seenValid[i] == valid)
             return;
-    if (seenCount >= 128)
-        return;
-    seen[seenCount++] = object;
+    seen[next] = object;
+    seenValid[next] = valid;
+    next = (next + 1) % kRing;
+    seenCount = seenCount < kRing ? seenCount + 1 : kRing;
     uint32_t f[6]{};
     const uint32_t offsets[6] = {0x04, 0x08, 0x0C, 0x7C, 0xA8, 0xE0};
     for (int i = 0; i < 6; ++i)
@@ -306,7 +316,11 @@ void ScannerLoop()
     for (unsigned round = 1;; ++round)
     {
         ScanOnce(round);
-        Sleep(dev::kShadowScanIntervalMs);
+        // While VR is connected but no stereo frame runs (dead, respawning, loading, menus), the next character's camera
+        // component is what VR waits for: scan again soon (2026-12-09: multiplayer respawns stayed flat ~5 s, the 3 s
+        // interval plus a 1-2.5 s scan).
+        const bool waiting = dev::kVrEnabled && vr::IsConnected() && !stereo::StereoActive();
+        Sleep(waiting ? dev::kShadowScanWaitingIntervalMs : dev::kShadowScanIntervalMs);
     }
 }
 

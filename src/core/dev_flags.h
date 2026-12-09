@@ -43,6 +43,8 @@ constexpr uint32_t kTraceGroups = kTraceCameraShadow;
 // Seconds between heap scans for objects to give shadow vtables (hooks/vmt_shadow.cpp). The first scans run until
 // objects are found; a level load creates new objects, so scanning continues at this interval.
 constexpr unsigned kShadowScanIntervalMs = 3000;
+// ... and while VR is connected but waiting for gameplay (death, respawn, loading, menus): the new character's camera.
+constexpr unsigned kShadowScanWaitingIntervalMs = 250;
 
 // Seconds between per-hook call-count summaries in avpvr_trace.log.
 constexpr unsigned kTraceSummaryIntervalMs = 5000;

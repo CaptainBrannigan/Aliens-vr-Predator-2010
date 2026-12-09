@@ -79,6 +79,9 @@ const Entry kEntries[] = {
     {"EyeFovBetweenFrames", "View", "Wide culling between frames (less pop-in)", Kind::Toggle, 1.0f, 0, 0, 0, 0, "",
      nullptr},
     {"ScreenWarp", "View", "Screen warp effects (the Alien's fisheye)", Kind::Toggle, 0.0f, 0, 0, 0, 0, "", nullptr},
+    {"ResolutionFromSteamVr", "View", "Resolution from SteamVR (experimental)", Kind::Toggle, 0.0f, 0, 0, 0, 0, "",
+     nullptr},
+    {"RenderSize", "View", "    Game render size", Kind::Info, 0, 0, 0, 0, 0, "", nullptr},
     {"HudPanel", "HUD", "HUD in a panel (off = full view)", Kind::Toggle, 1.0f, 0, 0, 0, 0, "", nullptr},
     {"HudWidthDeg", "HUD", "HUD size (width)", Kind::Number, 88.0f, 20.0f, 110.0f, 1.0f, 0, "deg", nullptr},
     {"HudDistanceCm", "HUD", "HUD distance", Kind::Number, 20.0f, 1.0f, 2000.0f, 1.0f, 0, "cm", nullptr},
@@ -241,6 +244,8 @@ enum Index
     kRoomScaleStepSpeed,
     kEyeFovBetweenFrames,
     kScreenWarp,
+    kResolutionFromSteamVr,
+    kRenderSize,
     kHudPanel,
     kHudWidthDeg,
     kHudDistanceCm,
@@ -520,7 +525,8 @@ void InitSets()
         for (int w : g_weaponSet.slots)
             weapon = weapon || w == i;
         if (!weapon && i != kLeftHanded && i != kHolsters && i != kHolsterGrabHand && i != kHolsterHoldToKeep &&
-            i != kShowGrabZones && kEntries[i].kind != Kind::Info && std::strcmp(kEntries[i].group, "Debug") != 0)
+            i != kShowGrabZones && i != kResolutionFromSteamVr && kEntries[i].kind != Kind::Info &&
+            std::strcmp(kEntries[i].group, "Debug") != 0)
             g_speciesSet.slots.push_back(i);
     }
 }
@@ -793,6 +799,7 @@ float RoomScaleStepSpeed() { return g_values[kRoomScaleStepSpeed].load(std::memo
 bool LayerAnimation() { return g_values[kLayerAnimation].load(std::memory_order_relaxed) != 0.0f; }
 bool EyeFovBetweenFrames() { return g_values[kEyeFovBetweenFrames].load(std::memory_order_relaxed) != 0.0f; }
 bool ScreenWarp() { return g_values[kScreenWarp].load(std::memory_order_relaxed) != 0.0f; }
+bool ResolutionFromSteamVr() { return g_values[kResolutionFromSteamVr].load(std::memory_order_relaxed) != 0.0f; }
 bool RollFromHeadOnly() { return g_values[kRollFromHeadOnly].load(std::memory_order_relaxed) != 0.0f; }
 bool HideMarineReticle() { return g_values[kHideMarineReticle].load(std::memory_order_relaxed) != 0.0f; }
 
@@ -1019,6 +1026,22 @@ void SetMotionControllersName(const char* name)
     AVP_LOG(kLog, "motion controllers: %s", name);
 }
 
+namespace {
+// Two buffers, as the controllers' name.
+char g_renderSizeTexts[2][128] = {"off", ""};
+std::atomic<int> g_renderSizeText{0};
+}
+void SetRenderSizeStatus(const char* text)
+{
+    const int current = g_renderSizeText.load(std::memory_order_acquire);
+    if (std::strcmp(g_renderSizeTexts[current], text) == 0)
+        return;
+    const int next = 1 - current;
+    snprintf(g_renderSizeTexts[next], sizeof(g_renderSizeTexts[next]), "%s", text);
+    g_renderSizeText.store(next, std::memory_order_release);
+    AVP_LOG(kLog, "game render size: %s", text);
+}
+
 int MenuCount() { return kMenuCount; }
 
 bool GetMenu(int index, MenuInfo* out)
@@ -1076,6 +1099,7 @@ bool GetMenu(int index, MenuInfo* out)
     out->text = e.kind == Kind::Choice && e.choiceLabel ? e.choiceLabel(static_cast<int>(v))
                 : index == kWeaponProfile               ? g_weaponSet.name
                 : index == kSpeciesProfile              ? g_speciesSet.name
+                : index == kRenderSize                  ? g_renderSizeTexts[g_renderSizeText.load(std::memory_order_acquire)]
                                                         : "";
     return true;
 }
